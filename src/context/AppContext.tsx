@@ -439,10 +439,24 @@ const cleanAndDeduplicateTokens = (list: QueueToken[]): QueueToken[] => {
       const tPrio = statusPriority[t.status] ?? 0;
       const ePrio = statusPriority[existing.status] ?? 0;
       if (tPrio > ePrio) {
-        // Keep real patient name if the Completed row had a generic name
+        // If Completed vs Reception Follow-up on same date+token, prefer the one with newer completedAt
+        if (t.status === 'Completed' && existing.status === 'Reception Follow-up') {
+          const tTime = t.completedAt ? new Date(t.completedAt).getTime() : 0;
+          const eTime = existing.completedAt ? new Date(existing.completedAt).getTime() : 0;
+          if (eTime > tTime) {
+            continue;
+          }
+        }
+        // Keep real patient name if the winning row had a generic name
         byTokenNumber.set(key, !tHasRealName && existingHasRealName ? { ...t, patientName: existing.patientName, patientId: existing.patientId, patientPhone: existing.patientPhone || t.patientPhone } : t);
       } else if (tPrio === ePrio && tHasRealName && !existingHasRealName) {
         byTokenNumber.set(key, t);
+      } else if (existing.status === 'Completed' && t.status === 'Reception Follow-up') {
+        const tTime = t.completedAt ? new Date(t.completedAt).getTime() : 0;
+        const eTime = existing.completedAt ? new Date(existing.completedAt).getTime() : 0;
+        if (tTime > eTime) {
+          byTokenNumber.set(key, !tHasRealName && existingHasRealName ? { ...t, patientName: existing.patientName, patientId: existing.patientId, patientPhone: existing.patientPhone || t.patientPhone } : t);
+        }
       }
     }
   }
@@ -1017,7 +1031,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setTokens((prev) => {
             const mapped = (dbTokens.value || []).map((t) => {
               const localMatch = prev.find((p) => p.id === t.id || p.tokenNumber === t.tokenNumber);
-              if (localMatch && localMatch.status === 'Reception Follow-up' && t.status === 'Completed') {
+              if (
+                localMatch &&
+                localMatch.status === 'Reception Follow-up' &&
+                (t.status === 'Completed' || t.status === 'In Consultation' || t.status === 'Called')
+              ) {
                 return { ...t, status: 'Reception Follow-up' as TokenStatus };
               }
               return t;
@@ -2208,19 +2226,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return next;
       });
 
-      // Persist to Supabase
-      saveTokenToDb(mergedToken).catch(() => { });
+      // Persist to Supabase and await before refreshState so DB has [RECEPTION_CHECKOUT]
+      await saveTokenToDb(mergedToken).catch(() => { });
     }
 
-    // Persist all matching tokens to Supabase
-    matchingTokens.forEach((tok) => {
-      const updatedTok: QueueToken = {
-        ...tok,
-        status: 'Reception Follow-up',
-        completedAt: nowIso
-      };
-      saveTokenToDb(updatedTok).catch(() => { });
-    });
+    // Persist any additional matching tokens to Supabase before refreshing
+    await Promise.all(
+      matchingTokens
+        .filter((tok) => !result.token || tok.id !== result.token.id)
+        .map((tok) =>
+          saveTokenToDb({
+            ...tok,
+            status: 'Reception Follow-up',
+            completedAt: nowIso
+          }).catch(() => { })
+        )
+    );
 
     // Free chair
     setChairs((prev) =>

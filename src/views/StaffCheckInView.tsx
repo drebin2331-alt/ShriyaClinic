@@ -216,10 +216,15 @@ export const StaffCheckInView: React.FC = () => {
   });
   // Bridge fallback: tokens in Reception Follow-up, OR today's Completed tokens with an unpaid today invoice
   const todayStr = new Date().toISOString().split('T')[0];
-  const unpaidTodayPatientIds = new Set(
-    invoices
-      .filter((inv) => (inv.status === 'Pending' || inv.status === 'Partial') && (inv.balance ?? inv.total) > 0 && (!inv.date || inv.date === todayStr))
-      .map((inv) => inv.patientId)
+  const localTodayStr = new Date().toLocaleDateString('en-CA');
+  const isTodayDate = (d?: string) => !d || d === todayStr || d === localTodayStr;
+
+  const unpaidTodayInvoices = invoices.filter(
+    (inv) => (inv.status === 'Pending' || inv.status === 'Partial') && (inv.balance ?? inv.total) > 0 && isTodayDate(inv.date)
+  );
+  const unpaidTodayPatientIds = new Set(unpaidTodayInvoices.map((inv) => inv.patientId).filter(Boolean));
+  const unpaidTodayPatientNames = new Set(
+    unpaidTodayInvoices.map((inv) => inv.patientName?.toLowerCase().trim()).filter((n) => n && n !== 'patient')
   );
   const closedTokenNumbers = new Set(
     visits.filter((v) => v.status === 'Completed' || v.status === 'Closed').map((v) => v.tokenId).filter(Boolean)
@@ -230,11 +235,13 @@ export const StaffCheckInView: React.FC = () => {
       if (t.tokenNumber?.startsWith('VIS-') || t.id?.startsWith('VIS-')) return false;
       const isFollowUp = t.status === 'Reception Follow-up';
       const tokenDate = t.date || (t.createdAt && t.createdAt.includes('T') ? t.createdAt.split('T')[0] : todayStr);
+      const hasUnpaidToday =
+        (t.patientId && unpaidTodayPatientIds.has(t.patientId)) ||
+        (t.patientName && unpaidTodayPatientNames.has(t.patientName.toLowerCase().trim()));
       const isCompletedWithUnpaidToday =
         t.status === 'Completed' &&
-        tokenDate === todayStr &&
-        t.patientId &&
-        unpaidTodayPatientIds.has(t.patientId) &&
+        isTodayDate(tokenDate) &&
+        Boolean(hasUnpaidToday) &&
         !closedTokenNumbers.has(t.tokenNumber);
       if (!isFollowUp && !isCompletedWithUnpaidToday) return false;
       const dedupKey = t.patientId && t.patientId !== 'PAT-TEMP' ? t.patientId : (t.tokenNumber || t.id);
