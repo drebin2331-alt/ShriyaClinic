@@ -271,9 +271,9 @@ export const BillingPaymentView: React.FC = () => {
                   <h3>{inv.patientName}</h3>
                   <p>{inv.date} · {inv.doctorName}</p>
                   <dl className="bill-amounts">
-                    <div><dt>Total</dt><dd>₹{inv.total.toLocaleString('en-IN')}</dd></div>
-                    <div><dt>Paid</dt><dd>₹{inv.paid.toLocaleString('en-IN')}</dd></div>
-                    <div><dt>Balance</dt><dd>₹{inv.balance.toLocaleString('en-IN')}</dd></div>
+                    <div><dt>Total</dt><dd>₹{(Number(inv.total) || 0).toLocaleString('en-IN')}</dd></div>
+                    <div><dt>Paid</dt><dd>₹{(Number(inv.paid ?? (inv as any).paidAmount) || 0).toLocaleString('en-IN')}</dd></div>
+                    <div><dt>Balance</dt><dd>₹{(Number(inv.balance) || 0).toLocaleString('en-IN')}</dd></div>
                   </dl>
                   <div className="bill-actions">
                     <button className="work-action" title="View & Print Invoice" onClick={() => setSelectedInvoiceForView(inv)}>
@@ -332,17 +332,17 @@ export const BillingPaymentView: React.FC = () => {
                         </td>
 
                         <td data-label="Total" className="py-3 px-3 text-right font-mono font-semibold text-slate-900">
-                          ₹{inv.total.toLocaleString()}
+                          ₹{(Number(inv.total) || 0).toLocaleString()}
                         </td>
 
                         <td data-label="Paid" className="py-3 px-3 text-right font-mono font-semibold text-emerald-700">
-                          ₹{inv.paid.toLocaleString()}
+                          ₹{(Number(inv.paid ?? (inv as any).paidAmount) || 0).toLocaleString()}
                         </td>
 
                         <td data-label="Balance Due" className="py-3 px-3 text-right font-mono font-bold">
-                          {inv.balance > 0 ? (
+                          {(Number(inv.balance) || 0) > 0 ? (
                             <span className="text-rose-600 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
-                              ₹{inv.balance.toLocaleString()}
+                              ₹{(Number(inv.balance) || 0).toLocaleString()}
                             </span>
                           ) : (
                             <span className="text-emerald-700">₹0</span>
@@ -1008,7 +1008,7 @@ export const BillingPaymentView: React.FC = () => {
                   >
                     {invoices.map((inv) => (
                       <option key={inv.id} value={inv.id}>
-                        {inv.id} — {inv.patientName} (Balance Due: ₹{inv.balance.toLocaleString()} / Total: ₹{inv.total.toLocaleString()})
+                        {inv.id} — {inv.patientName} (Balance Due: ₹{(Number(inv.balance) || 0).toLocaleString()} / Total: ₹{(Number(inv.total) || 0).toLocaleString()})
                       </option>
                     ))}
                   </select>
@@ -1026,15 +1026,15 @@ export const BillingPaymentView: React.FC = () => {
                     </div>
                     <div className="flex justify-between text-slate-600">
                       <span>Total Invoice:</span>
-                      <span className="font-mono">₹{selectedInvoiceForPayment.total.toLocaleString()}</span>
+                      <span className="font-mono">₹{(Number(selectedInvoiceForPayment.total) || 0).toLocaleString()}</span>
                     </div>
                     <div className="flex justify-between text-slate-600">
                       <span>Already Paid:</span>
-                      <span className="font-mono text-emerald-700">₹{selectedInvoiceForPayment.paid.toLocaleString()}</span>
+                      <span className="font-mono text-emerald-700">₹{(Number(selectedInvoiceForPayment.paid ?? (selectedInvoiceForPayment as any).paidAmount) || 0).toLocaleString()}</span>
                     </div>
                     <div className="flex justify-between font-bold text-slate-900 pt-1 border-t border-slate-200">
                       <span>Current Due:</span>
-                      <span className="font-mono text-rose-600">₹{selectedInvoiceForPayment.balance.toLocaleString()}</span>
+                      <span className="font-mono text-rose-600">₹{(Number(selectedInvoiceForPayment.balance) || 0).toLocaleString()}</span>
                     </div>
                   </div>
                 )}
