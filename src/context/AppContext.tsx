@@ -493,7 +493,8 @@ export const deduplicatePatients = (list: PatientRecord[]): PatientRecord[] => {
     if (rawP.id === 'PAT-2026-000101' || rawP.opNumber === 'OP-2026-00101') continue;
     if (isDemoPatientOrToken(rawP.name)) continue;
 
-    const fixedOp = FIXED_OP_BY_NAME[(rawP.name || '').trim().toLowerCase()];
+    const normNameNoSpace = (rawP.name || '').trim().toLowerCase().replace(/\s+/g, '');
+    const fixedOp = FIXED_OP_BY_NAME[normNameNoSpace];
     const p = fixedOp && rawP.opNumber !== fixedOp ? { ...rawP, opNumber: fixedOp } : rawP;
 
     const normPhone = (p.phone || '').replace(/\D/g, '').slice(-10);
