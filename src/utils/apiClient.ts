@@ -228,9 +228,10 @@ export const apiClient = {
     } catch (e: any) {
       if (e?.existingPatient) throw e;
       const randNum = Math.floor(1000 + Math.random() * 9000);
+      const fallbackOp = (data as any).opNumber || `OP-2026-${randNum}`;
       const fallbackPatient: PatientRecord = {
-        id: `PAT-2026-${randNum}`,
-        opNumber: `OP-2026-${randNum}`,
+        id: `PAT-${fallbackOp.replace(/^OP-/i, '')}`,
+        opNumber: fallbackOp,
         name: data.name,
         phone: data.phone,
         gender: data.gender,

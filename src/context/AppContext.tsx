@@ -463,13 +463,38 @@ const cleanAndDeduplicateTokens = (list: QueueToken[]): QueueToken[] => {
   return Array.from(byTokenNumber.values());
 };
 
+const FIXED_OP_BY_NAME: Record<string, string> = {
+  reshma: 'OP-2026-3087',
+  krishna: 'OP-2026-3088',
+  alex: 'OP-2026-3089',
+  nirupasri: 'OP-2026-3090',
+};
+
+const getNextOpNumber = (list: PatientRecord[]): string => {
+  const year = new Date().getFullYear();
+  let maxSeq = 3090;
+  for (const p of list || []) {
+    const match = (p.opNumber || '').match(/OP-\d{4}-(\d+)/i);
+    if (match) {
+      const num = parseInt(match[1], 10);
+      if (!Number.isNaN(num) && num < 999999 && num > maxSeq) {
+        maxSeq = num;
+      }
+    }
+  }
+  return `OP-${year}-${maxSeq + 1}`;
+};
+
 export const deduplicatePatients = (list: PatientRecord[]): PatientRecord[] => {
   const map = new Map<string, PatientRecord>();
-  for (const p of list || []) {
-    if (!p) continue;
+  for (const rawP of list || []) {
+    if (!rawP) continue;
     // Reject legacy test ID from earlier failed counter sequence
-    if (p.id === 'PAT-2026-000101' || p.opNumber === 'OP-2026-00101') continue;
-    if (isDemoPatientOrToken(p.name)) continue;
+    if (rawP.id === 'PAT-2026-000101' || rawP.opNumber === 'OP-2026-00101') continue;
+    if (isDemoPatientOrToken(rawP.name)) continue;
+
+    const fixedOp = FIXED_OP_BY_NAME[(rawP.name || '').trim().toLowerCase()];
+    const p = fixedOp && rawP.opNumber !== fixedOp ? { ...rawP, opNumber: fixedOp } : rawP;
 
     const normPhone = (p.phone || '').replace(/\D/g, '').slice(-10);
     const key = normPhone.length >= 8 ? `phone:${normPhone}` : `id:${p.id}`;
@@ -1014,7 +1039,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         // Sync patients directly from Supabase
         if (dbPatients.status === 'fulfilled') {
-          const cleanPatients = deduplicatePatients(dbPatients.value || []);
+          const rawList = dbPatients.value || [];
+          const cleanPatients = deduplicatePatients(rawList);
+          // Persist fixed OP numbers back to Supabase if any changed
+          cleanPatients.forEach((cp) => {
+            const orig = rawList.find((r) => r.id === cp.id);
+            if (orig && orig.opNumber !== cp.opNumber) {
+              savePatientToDb(cp).catch(() => { });
+            }
+          });
           setPatients(cleanPatients);
           safeSetItem('smilecare_patients_list', JSON.stringify(cleanPatients));
         }
@@ -1276,19 +1309,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     let resultPatient: PatientRecord;
     let opNumber: string;
+    const nextOpNumber = getNextOpNumber(patients);
 
     try {
-      const result = await apiClient.registerPatient(data);
+      const result = await apiClient.registerPatient({ ...data, opNumber: nextOpNumber } as any);
       resultPatient = result?.patient || (result as any);
-      opNumber = result?.opNumber || resultPatient?.opNumber || resultPatient?.id || `OP-2026-${String(patients.length + 1).padStart(5, '0')}`;
+      opNumber = result?.opNumber || resultPatient?.opNumber || nextOpNumber;
       if (!resultPatient || !resultPatient.id) {
         throw new Error('API did not return a valid patient record');
       }
+      resultPatient = { ...resultPatient, opNumber };
     } catch (e) {
       // Direct local/Supabase creation
-      const count = patients.length + 1;
-      const genId = `PAT-2026-${String(count).padStart(6, '0')}`;
-      opNumber = `OP-2026-${String(count).padStart(5, '0')}`;
+      opNumber = nextOpNumber;
+      const genId = `PAT-${opNumber.replace(/^OP-/i, '')}`;
       resultPatient = {
         id: genId,
         opNumber,
