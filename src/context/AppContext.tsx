@@ -518,7 +518,16 @@ export const deduplicatePatients = (list: PatientRecord[]): PatientRecord[] => {
       });
     }
   }
-  return Array.from(map.values()).sort((a, b) => a.id.localeCompare(b.id));
+  const extractOpSeq = (op?: string) => {
+    const m = (op || '').match(/OP-\d{4}-(\d+)/i);
+    return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+  };
+  return Array.from(map.values()).sort((a, b) => {
+    const seqA = extractOpSeq(a.opNumber);
+    const seqB = extractOpSeq(b.opNumber);
+    if (seqA !== seqB) return seqA - seqB;
+    return (a.opNumber || a.id).localeCompare(b.opNumber || b.id);
+  });
 };
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
