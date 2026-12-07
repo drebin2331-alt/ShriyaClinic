@@ -468,6 +468,11 @@ const FIXED_OP_BY_NAME: Record<string, string> = {
   krishna: 'OP-2026-3088',
   alex: 'OP-2026-3089',
   nirupasri: 'OP-2026-3090',
+  rihana: 'OP-2026-3091',
+  athira: 'OP-2026-3092',
+  peter: 'OP-2026-3093',
+  nithesh: 'OP-2026-3094',
+  ramesh: 'OP-2026-3095',
 };
 
 const getNextOpNumber = (list: PatientRecord[]): string => {
