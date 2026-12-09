@@ -473,16 +473,22 @@ const FIXED_OP_BY_NAME: Record<string, string> = {
   peter: 'OP-2026-3093',
   nithesh: 'OP-2026-3094',
   ramesh: 'OP-2026-3095',
+  dinesh: 'OP-2026-3096',
+  'r.morkelgideon': 'OP-2026-3097',
+  rmorkelgideon: 'OP-2026-3097',
+  andrewrusel: 'OP-2026-3098',
+  cyrilshobana: 'OP-2026-3099',
 };
 
 const getNextOpNumber = (list: PatientRecord[]): string => {
   const year = new Date().getFullYear();
-  let maxSeq = 3090;
+  let maxSeq = 3099;
+  const maxAllowedSeq = 3099 + (list?.length || 0) + 100;
   for (const p of list || []) {
     const match = (p.opNumber || '').match(/OP-\d{4}-(\d+)/i);
     if (match) {
       const num = parseInt(match[1], 10);
-      if (!Number.isNaN(num) && num < 999999 && num > maxSeq) {
+      if (!Number.isNaN(num) && num <= maxAllowedSeq && num > maxSeq) {
         maxSeq = num;
       }
     }
