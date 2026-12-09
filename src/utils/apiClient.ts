@@ -229,8 +229,9 @@ export const apiClient = {
       if (e?.existingPatient) throw e;
       const randNum = Math.floor(1000 + Math.random() * 9000);
       const fallbackOp = (data as any).opNumber || `OP-2026-${randNum}`;
+      const uniqueId = `PAT-${new Date().getFullYear()}-${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
       const fallbackPatient: PatientRecord = {
-        id: `PAT-${fallbackOp.replace(/^OP-/i, '')}`,
+        id: uniqueId,
         opNumber: fallbackOp,
         name: data.name,
         phone: data.phone,

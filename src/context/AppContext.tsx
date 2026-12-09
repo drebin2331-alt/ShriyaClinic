@@ -509,7 +509,7 @@ export const deduplicatePatients = (list: PatientRecord[]): PatientRecord[] => {
     const p = fixedOp && rawP.opNumber !== fixedOp ? { ...rawP, opNumber: fixedOp } : rawP;
 
     const normPhone = (p.phone || '').replace(/\D/g, '').slice(-10);
-    const key = normPhone.length >= 8 ? `phone:${normPhone}` : `id:${p.id}`;
+    const key = normPhone.length >= 8 ? `phone:${normPhone}::name:${normNameNoSpace}` : `id:${p.id}`;
 
     const existing = map.get(key);
     if (!existing) {
@@ -1341,9 +1341,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       resultPatient = { ...resultPatient, opNumber };
     } catch (e) {
-      // Direct local/Supabase creation
+      // Direct local/Supabase creation — use unique primary id so concurrent registrations never overwrite each other in Supabase
       opNumber = nextOpNumber;
-      const genId = `PAT-${opNumber.replace(/^OP-/i, '')}`;
+      const genId = `PAT-${new Date().getFullYear()}-${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
       resultPatient = {
         id: genId,
         opNumber,
