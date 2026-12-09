@@ -213,7 +213,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         const { data: profiles, error } = await supabase
           .from('profiles')
-          .select('*')
+          .select('id, email, password, name, role, title, phone, avatar, doctor_id, patient_id, specialization, qualification, room_number, status')
           .or(`email.ilike.${lookupKey},phone.eq.${cleanEmail}`)
           .limit(1);
 

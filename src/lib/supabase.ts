@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { trackSupabaseEgress } from './supabaseMonitor';
 import {
   PatientRecord,
   Appointment,
@@ -174,53 +175,103 @@ const handleSupabaseError = (context: string, error: any): void => {
 };
 
 // ============================================================================
-// PATIENTS DATA LAYER
+// PATIENTS DATA LAYER (Summary list vs Lazy-loaded heavy clinical JSONB)
 // ============================================================================
-export const fetchPatientsFromDb = async (): Promise<PatientRecord[]> => {
+const PATIENT_SUMMARY_COLUMNS =
+  'id, op_number, name, date_of_birth, phone, secondary_phone, email, age, gender, address, referral_source, registered_by, emergency_contact, assigned_doctor_id, assigned_doctor_name, first_visit_date, last_visit, total_visits, upcoming_appointment_date, current_treatment, status, outstanding_balance, case_sheet_completed, case_sheet_completed_at, created_at';
+
+const PATIENT_DETAIL_COLUMNS =
+  'id, medical_history, dental_history, dental_chart, clinical_notes, treatment_plans, allergies, visits';
+
+const mapPatientRow = (row: any, includeHeavy = false): PatientRecord => ({
+  id: row.id,
+  opNumber: row.op_number,
+  name: row.name,
+  dateOfBirth: row.date_of_birth,
+  phone: row.phone,
+  secondaryPhone: row.secondary_phone,
+  email: row.email,
+  age: row.age || 0,
+  gender: row.gender || 'Other',
+  address: row.address,
+  referralSource: row.referral_source,
+  registeredBy: row.registered_by,
+  emergencyContact: row.emergency_contact || { name: '', phone: '', relation: '' },
+  assignedDoctorId: row.assigned_doctor_id,
+  assignedDoctorName: row.assigned_doctor_name,
+  firstVisitDate: row.first_visit_date || row.created_at,
+  lastVisit: row.last_visit || row.created_at,
+  totalVisits: row.total_visits || 1,
+  upcomingAppointmentDate: row.upcoming_appointment_date,
+  currentTreatment: row.current_treatment,
+  status: row.status || 'New Patient',
+  outstandingBalance: Number(row.outstanding_balance) || 0,
+  caseSheetCompleted: Boolean(row.case_sheet_completed || row.dental_history?.caseSheetCompleted),
+  caseSheetCompletedAt: row.dental_history?.completedAt || row.case_sheet_completed_at,
+  medicalHistory: includeHeavy ? (row.medical_history || { allergies: [], conditions: [] }) : { allergies: [], conditions: [] },
+  dentalHistory: includeHeavy ? (row.dental_history || {}) : {},
+  dentalChart: includeHeavy && Array.isArray(row.dental_chart) ? row.dental_chart : [],
+  clinicalNotes: includeHeavy ? (row.clinical_notes || []) : [],
+  treatmentPlans: includeHeavy && Array.isArray(row.treatment_plans) ? row.treatment_plans : [],
+  allergies: includeHeavy ? (row.allergies || []) : [],
+  visits: includeHeavy ? (row.visits || []) : []
+});
+
+export const fetchPatientsFromDb = async (options?: {
+  limit?: number;
+  offset?: number;
+  includeHeavyClinical?: boolean;
+}): Promise<PatientRecord[]> => {
   if (!isSupabaseAvailable()) return [];
+  const limit = options?.limit ?? 100;
+  const offset = options?.offset ?? 0;
+  const includeHeavy = Boolean(options?.includeHeavyClinical);
+  const cols = includeHeavy ? `${PATIENT_SUMMARY_COLUMNS}, ${PATIENT_DETAIL_COLUMNS.replace(/^id,\s*/, '')}` : PATIENT_SUMMARY_COLUMNS;
+
   const { data, error } = await supabase
     .from('patients')
-    .select('*')
-    .order('created_at', { ascending: false });
+    .select(cols)
+    .order('created_at', { ascending: false })
+    .range(offset, offset + limit - 1);
 
   if (error) {
     handleSupabaseError('Error fetching patients from Supabase:', error);
     return [];
   }
 
-  return (data || []).map((row: any) => ({
-    id: row.id,
-    opNumber: row.op_number,
-    name: row.name,
-    dateOfBirth: row.date_of_birth,
-    phone: row.phone,
-    secondaryPhone: row.secondary_phone,
-    email: row.email,
-    age: row.age || 0,
-    gender: row.gender || 'Other',
-    address: row.address,
-    referralSource: row.referral_source,
-    registeredBy: row.registered_by,
-    emergencyContact: row.emergency_contact || { name: '', phone: '', relation: '' },
-    assignedDoctorId: row.assigned_doctor_id,
-    assignedDoctorName: row.assigned_doctor_name,
-    firstVisitDate: row.first_visit_date || row.created_at,
-    lastVisit: row.last_visit || row.created_at,
-    totalVisits: row.total_visits || 1,
-    upcomingAppointmentDate: row.upcoming_appointment_date,
-    currentTreatment: row.current_treatment,
-    status: row.status || 'New Patient',
-    outstandingBalance: Number(row.outstanding_balance) || 0,
-    caseSheetCompleted: Boolean(row.case_sheet_completed || row.dental_history?.caseSheetCompleted),
-    caseSheetCompletedAt: row.dental_history?.completedAt || row.case_sheet_completed_at,
-    medicalHistory: row.medical_history || { allergies: [], conditions: [] },
-    dentalHistory: row.dental_history || {},
-    dentalChart: Array.isArray(row.dental_chart) ? row.dental_chart : [],
-    clinicalNotes: row.clinical_notes || [],
-    treatmentPlans: Array.isArray(row.treatment_plans) ? row.treatment_plans : [],
-    allergies: row.allergies || [],
-    visits: row.visits || []
-  }));
+  trackSupabaseEgress('patients', data);
+  return (data || []).map((row: any) => mapPatientRow(row, includeHeavy));
+};
+
+export const fetchPatientDetailsFromDb = async (
+  patientId: string
+): Promise<Partial<PatientRecord> | null> => {
+  if (!isSupabaseAvailable() || !patientId) return null;
+  const { data, error } = await supabase
+    .from('patients')
+    .select(PATIENT_DETAIL_COLUMNS)
+    .eq('id', patientId)
+    .maybeSingle();
+
+  if (error) {
+    handleSupabaseError('Error fetching patient clinical details from Supabase:', error);
+    return null;
+  }
+  if (!data) return null;
+
+  trackSupabaseEgress('patients:detail', data);
+  return {
+    id: data.id,
+    caseSheetCompleted: Boolean(data.dental_history?.caseSheetCompleted),
+    caseSheetCompletedAt: data.dental_history?.completedAt,
+    medicalHistory: data.medical_history || { allergies: [], conditions: [] },
+    dentalHistory: data.dental_history || {},
+    dentalChart: Array.isArray(data.dental_chart) ? data.dental_chart : [],
+    clinicalNotes: data.clinical_notes || [],
+    treatmentPlans: Array.isArray(data.treatment_plans) ? data.treatment_plans : [],
+    allergies: data.allergies || [],
+    visits: data.visits || []
+  };
 };
 
 export const toValidTimestampTz = (val: string | null | undefined, baseDate?: string): string | null => {
@@ -318,17 +369,33 @@ export const deletePatientFromDb = async (patientId: string): Promise<void> => {
 // ============================================================================
 // APPOINTMENTS DATA LAYER
 // ============================================================================
-export const fetchAppointmentsFromDb = async (): Promise<Appointment[]> => {
+const APPOINTMENT_COLUMNS =
+  'id, token_id, patient_id, patient_name, patient_phone, patient_age, patient_gender, patient_email, doctor_id, doctor_name, date, time_slot, reason_for_visit, status, appointment_status, amount, notes, created_at';
+
+export const fetchAppointmentsFromDb = async (options?: {
+  limit?: number;
+  offset?: number;
+  fromDate?: string;
+}): Promise<Appointment[]> => {
   if (!isSupabaseAvailable()) return [];
+  const limit = options?.limit ?? 100;
+  const offset = options?.offset ?? 0;
+  const defaultFromDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const fromDate = options?.fromDate ?? defaultFromDate;
+
   const { data, error } = await supabase
     .from('appointments')
-    .select('*')
-    .order('created_at', { ascending: false });
+    .select(APPOINTMENT_COLUMNS)
+    .gte('date', fromDate)
+    .order('created_at', { ascending: false })
+    .range(offset, offset + limit - 1);
 
   if (error) {
     handleSupabaseError('Error fetching appointments from Supabase:', error);
     return [];
   }
+
+  trackSupabaseEgress('appointments', data);
 
   return (data || []).map((row: any) => ({
     id: row.id,
@@ -392,17 +459,31 @@ export const deleteAppointmentFromDb = async (aptId: string): Promise<void> => {
 // ============================================================================
 // QUEUE TOKENS DATA LAYER
 // ============================================================================
-export const fetchTokensFromDb = async (): Promise<QueueToken[]> => {
+const TOKEN_COLUMNS =
+  'id, token_number, visit_id, appointment_id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, chair_id, status, priority, reason_for_visit, estimated_wait_minutes, called_at, started_at, completed_at, created_at, date';
+
+export const fetchTokensFromDb = async (options?: {
+  limit?: number;
+  fromDateIso?: string;
+}): Promise<QueueToken[]> => {
   if (!isSupabaseAvailable()) return [];
+  const limit = options?.limit ?? 100;
+  const defaultFromIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const fromDateIso = options?.fromDateIso ?? defaultFromIso;
+
   const { data, error } = await supabase
     .from('tokens')
-    .select('*')
-    .order('created_at', { ascending: false });
+    .select(TOKEN_COLUMNS)
+    .gte('created_at', fromDateIso)
+    .order('created_at', { ascending: false })
+    .limit(limit);
 
   if (error) {
     handleSupabaseError('Error fetching tokens from Supabase:', error);
     return [];
   }
+
+  trackSupabaseEgress('tokens', data);
 
   return (data || []).map((row: any) => {
     const rawReason: string | undefined = row.reason_for_visit || undefined;
@@ -545,17 +626,29 @@ export const saveTokenToDb = async (token: QueueToken): Promise<void> => {
 // ============================================================================
 // INVOICES & PAYMENTS DATA LAYER
 // ============================================================================
-export const fetchInvoicesFromDb = async (): Promise<Invoice[]> => {
+const INVOICE_COLUMNS =
+  'id, visit_id, patient_id, patient_name, doctor_name, items, subtotal, discount, tax, total, paid, balance, status, due_date, created_at';
+
+export const fetchInvoicesFromDb = async (options?: {
+  limit?: number;
+  offset?: number;
+}): Promise<Invoice[]> => {
   if (!isSupabaseAvailable()) return [];
+  const limit = options?.limit ?? 100;
+  const offset = options?.offset ?? 0;
+
   const { data, error } = await supabase
     .from('invoices')
-    .select('*')
-    .order('created_at', { ascending: false });
+    .select(INVOICE_COLUMNS)
+    .order('created_at', { ascending: false })
+    .range(offset, offset + limit - 1);
 
   if (error) {
     handleSupabaseError('Error fetching invoices from Supabase:', error);
     return [];
   }
+
+  trackSupabaseEgress('invoices', data);
 
   return (data || []).map((row: any) => {
     // Map Supabase DB status ('PAID', 'PARTIALLY_PAID', 'UNPAID', 'CANCELLED') → app status
@@ -655,17 +748,29 @@ export const deleteInvoiceFromDb = async (invoiceId: string): Promise<void> => {
   }
 };
 
-export const fetchPaymentsFromDb = async (): Promise<PaymentRecord[]> => {
+const PAYMENT_COLUMNS =
+  'id, invoice_id, patient_id, patient_name, amount, payment_method, reference_number, receipt_number, notes, received_by, date, created_at';
+
+export const fetchPaymentsFromDb = async (options?: {
+  limit?: number;
+  offset?: number;
+}): Promise<PaymentRecord[]> => {
   if (!isSupabaseAvailable()) return [];
+  const limit = options?.limit ?? 100;
+  const offset = options?.offset ?? 0;
+
   const { data, error } = await supabase
     .from('payments')
-    .select('*')
-    .order('created_at', { ascending: false });
+    .select(PAYMENT_COLUMNS)
+    .order('created_at', { ascending: false })
+    .range(offset, offset + limit - 1);
 
   if (error) {
     handleSupabaseError('Error fetching payments from Supabase:', error);
     return [];
   }
+
+  trackSupabaseEgress('payments', data);
 
   return (data || []).map((row: any) => ({
     id: row.id,
@@ -728,13 +833,15 @@ export const fetchChairsFromDb = async (): Promise<DentalChair[]> => {
   if (!isSupabaseAvailable()) return [];
   const { data, error } = await supabase
     .from('dental_chairs')
-    .select('*')
+    .select('id, name, doctor_id, doctor_name, status, current_token_id, current_patient_name, is_operational')
     .order('id', { ascending: true });
 
   if (error) {
     handleSupabaseError('Error fetching chairs from Supabase:', error);
     return [];
   }
+
+  trackSupabaseEgress('dental_chairs', data);
 
   return (data || []).map((row: any) => ({
     id: row.id,
@@ -768,17 +875,29 @@ export const saveChairToDb = async (chair: DentalChair): Promise<void> => {
 // ============================================================================
 // PRESCRIPTIONS DATA LAYER
 // ============================================================================
-export const fetchPrescriptionsFromDb = async (): Promise<PrescriptionRecord[]> => {
+const PRESCRIPTION_COLUMNS =
+  'id, visit_id, patient_id, patient_name, patient_op_number, patient_age, patient_gender, doctor_id, doctor_name, date, diagnosis, items, doctor_notes, follow_up_date, created_at';
+
+export const fetchPrescriptionsFromDb = async (options?: {
+  limit?: number;
+  offset?: number;
+}): Promise<PrescriptionRecord[]> => {
   if (!isSupabaseAvailable()) return [];
+  const limit = options?.limit ?? 100;
+  const offset = options?.offset ?? 0;
+
   const { data, error } = await supabase
     .from('prescriptions')
-    .select('*')
-    .order('created_at', { ascending: false });
+    .select(PRESCRIPTION_COLUMNS)
+    .order('created_at', { ascending: false })
+    .range(offset, offset + limit - 1);
 
   if (error) {
     handleSupabaseError('Error fetching prescriptions from Supabase:', error);
     return [];
   }
+
+  trackSupabaseEgress('prescriptions', data);
 
   return (data || []).map((row: any) => ({
     id: row.id,
@@ -876,8 +995,9 @@ export const fetchProfilesFromDb = async (): Promise<ProfileRecord[]> => {
   try {
     const { data, error } = await supabase
       .from('profiles')
-      .select('*')
-      .order('created_at', { ascending: false });
+      .select('id, email, password, name, role, title, phone, avatar, doctor_id, patient_id, specialization, qualification, room_number, status, created_at')
+      .order('created_at', { ascending: false })
+      .limit(100);
 
     if (error) {
       if (isSupabaseBillingError(error)) {
@@ -887,6 +1007,8 @@ export const fetchProfilesFromDb = async (): Promise<ProfileRecord[]> => {
       }
       return [];
     }
+
+    trackSupabaseEgress('profiles', data);
 
     return (data || []).map((row: any) => ({
       id: row.id,
@@ -993,17 +1115,20 @@ export const deleteProfileFromDb = async (idOrEmail: string): Promise<boolean> =
 // ONLINE WEBSITE CONSULTATION ENQUIRIES
 // ============================================================================
 
-export const fetchEnquiriesFromDb = async (): Promise<PatientEnquiry[]> => {
+export const fetchEnquiriesFromDb = async (options?: { limit?: number }): Promise<PatientEnquiry[]> => {
   if (!isSupabaseAvailable()) return [];
+  const limit = options?.limit ?? 50;
   try {
     // 1. Check direct enquiries table
     try {
       const { data: directData, error: directErr } = await supabase
         .from('enquiries')
-        .select('*')
-        .order('created_at', { ascending: false });
+        .select('id, patient_name, phone, email, preferred_date, preferred_time_window, chief_complaint, preferred_doctor_id, preferred_doctor_name, notes, status, created_at')
+        .order('created_at', { ascending: false })
+        .limit(limit);
 
       if (!directErr && directData && directData.length > 0) {
+        trackSupabaseEgress('enquiries', directData);
         return directData.map((d: any) => ({
           id: d.id,
           patientName: d.patient_name || d.patientName || 'Visitor',
@@ -1024,9 +1149,14 @@ export const fetchEnquiriesFromDb = async (): Promise<PatientEnquiry[]> => {
     // 2. Fetch from audit_events (guaranteed by public RLS policy)
     const { data: auditData, error: auditErr } = await supabase
       .from('audit_events')
-      .select('*')
+      .select('id, entity_id, actor_name, details, timestamp')
       .eq('entity_type', 'enquiry')
-      .order('timestamp', { ascending: false });
+      .order('timestamp', { ascending: false })
+      .limit(limit);
+
+    if (!auditErr && auditData) {
+      trackSupabaseEgress('audit_events:enquiries', auditData);
+    }
 
     if (!auditErr && auditData && auditData.length > 0) {
       const mapped: PatientEnquiry[] = [];
@@ -1107,7 +1237,7 @@ export const updateEnquiryStatusInDb = async (id: string, status: PatientEnquiry
   try {
     const { data } = await supabase
       .from('audit_events')
-      .select('*')
+      .select('id, details')
       .eq('entity_type', 'enquiry')
       .eq('entity_id', id)
       .maybeSingle();

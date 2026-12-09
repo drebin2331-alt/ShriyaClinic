@@ -77,8 +77,10 @@ export const StaffCheckInView: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<'queue' | 'scheduled' | 'enquiries' | 'returning' | 'checkout'>('queue');
 
   useEffect(() => {
-    if ((activeSubTab === 'enquiries' || activeSubTab === 'checkout') && refreshState) {
-      refreshState();
+    if (activeSubTab === 'enquiries' && refreshState) {
+      refreshState(false, ['enquiries']);
+    } else if (activeSubTab === 'checkout' && refreshState) {
+      refreshState(false, ['tokens', 'invoices']);
     }
   }, [activeSubTab, refreshState]);
   const [searchTerm, setSearchTerm] = useState('');

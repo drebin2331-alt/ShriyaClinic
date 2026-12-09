@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import {
   ViewMode,
   Appointment,
@@ -61,6 +61,7 @@ import {
   probeSupabaseAvailability,
   subscribeSupabaseStatus,
   fetchPatientsFromDb,
+  fetchPatientDetailsFromDb,
   savePatientToDb,
   deletePatientFromDb,
   fetchAppointmentsFromDb,
@@ -358,7 +359,9 @@ interface AppContextType {
     notes?: string;
   }) => Promise<Invoice>;
   deleteInvoice: (invoiceId: string) => Promise<void>;
-  refreshState: () => Promise<void>;
+  refreshState: (force?: boolean, scopes?: Array<'patients' | 'appointments' | 'tokens' | 'invoices' | 'payments' | 'chairs' | 'profiles' | 'enquiries' | 'prescriptions'>) => Promise<void>;
+  loadPatientDetails: (patientId: string, force?: boolean) => Promise<void>;
+  loadMorePatients: () => Promise<boolean>;
   isSidebarCollapsed: boolean;
   toggleSidebar: () => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
@@ -893,9 +896,82 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Synchronize state from authoritative Backend API and Cloud DB
-  const refreshState = useCallback(async () => {
-    // 1. Fetch authoritative full clinic state from backend API (/api/state)
+  type SyncScope = 'patients' | 'appointments' | 'tokens' | 'invoices' | 'payments' | 'chairs' | 'profiles' | 'enquiries' | 'prescriptions';
+  const ALL_SCOPES: SyncScope[] = ['patients', 'appointments', 'tokens', 'invoices', 'payments', 'chairs', 'profiles', 'enquiries', 'prescriptions'];
+  const SCOPE_STALE_MS: Record<SyncScope, number> = {
+    patients: 5 * 60 * 1000,
+    appointments: 60 * 1000,
+    tokens: 10 * 1000,
+    invoices: 2 * 60 * 1000,
+    payments: 2 * 60 * 1000,
+    chairs: 30 * 1000,
+    profiles: 10 * 60 * 1000,
+    enquiries: 2 * 60 * 1000,
+    prescriptions: 2 * 60 * 1000,
+  };
+  const lastFetchedAtRef = useRef<Partial<Record<SyncScope, number>>>({});
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const realtimeConnectedRef = useRef<boolean>(false);
+  const loadedPatientDetailsRef = useRef<Set<string>>(new Set());
+  const patientsOffsetRef = useRef<number>(100);
+
+  // Lazy-load heavy clinical JSONB (dentalChart, clinicalNotes, treatmentPlans, etc.) only when opening a patient's chart
+  const loadPatientDetails = useCallback(async (patientId: string, force = false) => {
+    if (!patientId || patientId === 'PAT-TEMP') return;
+    if (!force && loadedPatientDetailsRef.current.has(patientId)) return;
+    loadedPatientDetailsRef.current.add(patientId);
+    try {
+      const details = await fetchPatientDetailsFromDb(patientId);
+      if (!details) return;
+      setPatients((prev) =>
+        prev.map((p) => (p.id === patientId ? { ...p, ...details } : p))
+      );
+      setSelectedPatientForDetail((curr) =>
+        curr && curr.id === patientId ? { ...curr, ...details } : curr
+      );
+    } catch {
+      loadedPatientDetailsRef.current.delete(patientId);
+    }
+  }, []);
+
+  // Load next page of older patients on demand
+  const loadMorePatients = useCallback(async (): Promise<boolean> => {
+    if (!(await probeSupabaseAvailability())) return false;
+    const offset = patientsOffsetRef.current;
+    const nextPage = await fetchPatientsFromDb({ limit: 50, offset });
+    if (nextPage.length === 0) return false;
+    patientsOffsetRef.current = offset + nextPage.length;
+    setPatients((prev) => {
+      const prevMap = new Map<string, PatientRecord>(prev.map((p) => [p.id, p]));
+      const mergedIncoming = nextPage.map((np) => {
+        const existing = prevMap.get(np.id);
+        return existing
+          ? {
+              ...np,
+              medicalHistory: existing.medicalHistory,
+              dentalHistory: existing.dentalHistory,
+              dentalChart: existing.dentalChart?.length ? existing.dentalChart : np.dentalChart,
+              clinicalNotes: existing.clinicalNotes?.length ? existing.clinicalNotes : np.clinicalNotes,
+              treatmentPlans: existing.treatmentPlans?.length ? existing.treatmentPlans : np.treatmentPlans,
+              allergies: existing.allergies?.length ? existing.allergies : np.allergies,
+              visits: existing.visits?.length ? existing.visits : np.visits,
+            }
+          : np;
+      });
+      return deduplicatePatients([...prev, ...mergedIncoming]);
+    });
+    return nextPage.length === 50;
+  }, []);
+
+  // Synchronize state from authoritative Backend API and Cloud DB (deduplicated, TTL-cached, scoped)
+  const refreshState = useCallback(async (force = false, requestedScopes?: SyncScope[]) => {
+    if (refreshInFlightRef.current && !force) {
+      return refreshInFlightRef.current;
+    }
+
+    const runSync = async () => {
+    // 1. Fetch authoritative clinic state from backend API (/api/state) only on initial/full sync
+    if (!requestedScopes || requestedScopes.length === 0) {
     try {
       const data = await apiClient.getState();
 
@@ -1032,56 +1108,82 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch (err) {
       // Local fallback
     }
+    } // end initial/full /api/state guard
 
-    // 2. Secondary Supabase Cloud Synchronization (Additive only — NEVER destructive)
+    // 2. Secondary Supabase Cloud Synchronization (Scoped, TTL-cached, Additive only)
     if (await probeSupabaseAvailability()) {
       try {
+        const now = Date.now();
+        const targetScopes = requestedScopes && requestedScopes.length > 0 ? requestedScopes : ALL_SCOPES;
+        const dueScopes = new Set<SyncScope>(
+          targetScopes.filter((scope) => force || now - (lastFetchedAtRef.current[scope] || 0) >= SCOPE_STALE_MS[scope])
+        );
+
+        if (dueScopes.size === 0) return;
+        dueScopes.forEach((s) => { lastFetchedAtRef.current[s] = now; });
+
         const [
-          dbPatients, 
-          dbAppointments, 
-          dbTokens, 
-          dbInvoices, 
-          dbPayments, 
-          dbChairs, 
-          dbProfiles, 
+          dbPatients,
+          dbAppointments,
+          dbTokens,
+          dbInvoices,
+          dbPayments,
+          dbChairs,
+          dbProfiles,
           dbEnquiries,
           dbPrescriptions
         ] = await Promise.allSettled([
-          fetchPatientsFromDb(),
-          fetchAppointmentsFromDb(),
-          fetchTokensFromDb(),
-          fetchInvoicesFromDb(),
-          fetchPaymentsFromDb(),
-          fetchChairsFromDb(),
-          fetchProfilesFromDb(),
-          fetchEnquiriesFromDb(),
-          fetchPrescriptionsFromDb()
+          dueScopes.has('patients') ? fetchPatientsFromDb({ limit: 100, offset: 0 }) : Promise.resolve(null),
+          dueScopes.has('appointments') ? fetchAppointmentsFromDb({ limit: 100 }) : Promise.resolve(null),
+          dueScopes.has('tokens') ? fetchTokensFromDb({ limit: 100 }) : Promise.resolve(null),
+          dueScopes.has('invoices') ? fetchInvoicesFromDb({ limit: 100 }) : Promise.resolve(null),
+          dueScopes.has('payments') ? fetchPaymentsFromDb({ limit: 100 }) : Promise.resolve(null),
+          dueScopes.has('chairs') ? fetchChairsFromDb() : Promise.resolve(null),
+          dueScopes.has('profiles') ? fetchProfilesFromDb() : Promise.resolve(null),
+          dueScopes.has('enquiries') ? fetchEnquiriesFromDb({ limit: 50 }) : Promise.resolve(null),
+          dueScopes.has('prescriptions') ? fetchPrescriptionsFromDb({ limit: 100 }) : Promise.resolve(null),
         ]);
 
-        // Sync patients directly from Supabase
-        if (dbPatients.status === 'fulfilled') {
+        // Sync patients summary directly from Supabase (preserving any already-loaded heavy clinical data)
+        if (dbPatients.status === 'fulfilled' && dbPatients.value !== null) {
           const rawList = dbPatients.value || [];
-          const cleanPatients = deduplicatePatients(rawList);
-          // Persist fixed OP numbers back to Supabase if any changed
-          cleanPatients.forEach((cp) => {
-            const orig = rawList.find((r) => r.id === cp.id);
-            if (orig && orig.opNumber !== cp.opNumber) {
-              savePatientToDb(cp).catch(() => { });
-            }
+          setPatients((prev) => {
+            const prevMap = new Map<string, PatientRecord>((prev || []).map((p) => [p.id, p]));
+            const mergedWithHeavy = rawList.map((summaryPat) => {
+              const existing = prevMap.get(summaryPat.id);
+              if (!existing) return summaryPat;
+              return {
+                ...summaryPat,
+                medicalHistory: existing.medicalHistory,
+                dentalHistory: Object.keys(existing.dentalHistory || {}).length ? existing.dentalHistory : summaryPat.dentalHistory,
+                dentalChart: existing.dentalChart?.length ? existing.dentalChart : summaryPat.dentalChart,
+                clinicalNotes: existing.clinicalNotes?.length ? existing.clinicalNotes : summaryPat.clinicalNotes,
+                treatmentPlans: existing.treatmentPlans?.length ? existing.treatmentPlans : summaryPat.treatmentPlans,
+                allergies: existing.allergies?.length ? existing.allergies : summaryPat.allergies,
+                visits: existing.visits?.length ? existing.visits : summaryPat.visits,
+              };
+            });
+            const cleanPatients = deduplicatePatients(mergedWithHeavy);
+            cleanPatients.forEach((cp) => {
+              const orig = rawList.find((r) => r.id === cp.id);
+              if (orig && orig.opNumber !== cp.opNumber) {
+                savePatientToDb(cp).catch(() => { });
+              }
+            });
+            safeSetItem('smilecare_patients_list', JSON.stringify(cleanPatients));
+            return cleanPatients;
           });
-          setPatients(cleanPatients);
-          safeSetItem('smilecare_patients_list', JSON.stringify(cleanPatients));
         }
 
         // Sync appointments directly from Supabase
-        if (dbAppointments.status === 'fulfilled') {
+        if (dbAppointments.status === 'fulfilled' && dbAppointments.value !== null) {
           const cleanAppointments = (dbAppointments.value || []).filter((a) => !isDemoPatientOrToken(a.patientName));
           setAppointments(cleanAppointments);
           safeSetItem('smilecare_appointments_list', JSON.stringify(cleanAppointments));
         }
 
         // Sync tokens directly from Supabase
-        if (dbTokens.status === 'fulfilled') {
+        if (dbTokens.status === 'fulfilled' && dbTokens.value !== null) {
           setTokens((prev) => {
             const mapped = (dbTokens.value || []).map((t) => {
               const localMatch = prev.find((p) => p.id === t.id || p.tokenNumber === t.tokenNumber);
@@ -1101,21 +1203,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         // Sync invoices directly from Supabase
-        if (dbInvoices.status === 'fulfilled') {
+        if (dbInvoices.status === 'fulfilled' && dbInvoices.value !== null) {
           const cleanInvoices = (dbInvoices.value || []).filter((i) => !isDemoPatientOrToken(i.patientName));
           setInvoices(cleanInvoices);
           safeSetItem('smilecare_invoices_list', JSON.stringify(cleanInvoices));
         }
 
         // Sync payments directly from Supabase
-        if (dbPayments.status === 'fulfilled') {
+        if (dbPayments.status === 'fulfilled' && dbPayments.value !== null) {
           const cleanPayments = (dbPayments.value || []).filter((p) => !isDemoPatientOrToken(p.patientName));
           setPayments(cleanPayments);
           safeSetItem('smilecare_payments_list', JSON.stringify(cleanPayments));
         }
 
         // Sync prescriptions directly from Supabase
-        if (dbPrescriptions.status === 'fulfilled' && dbPrescriptions.value && dbPrescriptions.value.length > 0) {
+        if (dbPrescriptions.status === 'fulfilled' && dbPrescriptions.value !== null && dbPrescriptions.value.length > 0) {
           setPrescriptions((prev) => {
             const map = new Map<string, PrescriptionRecord>();
             (prev || []).forEach((p) => map.set(p.id, p));
@@ -1129,7 +1231,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         // Sync online enquiries directly from Supabase
-        if (dbEnquiries.status === 'fulfilled' && dbEnquiries.value && dbEnquiries.value.length > 0) {
+        if (dbEnquiries.status === 'fulfilled' && dbEnquiries.value !== null && dbEnquiries.value.length > 0) {
           setEnquiries((prev) => {
             const map = new Map<string, PatientEnquiry>();
             (prev || []).forEach((e) => map.set(e.id, e));
@@ -1142,12 +1244,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
         }
 
-        if (dbChairs.status === 'fulfilled' && dbChairs.value && dbChairs.value.length > 0) {
+        if (dbChairs.status === 'fulfilled' && dbChairs.value !== null && dbChairs.value.length > 0) {
           setChairs(dbChairs.value);
         }
 
         // Profiles / Doctors: Authoritative synchronization from Supabase profiles
-        if (dbProfiles.status === 'fulfilled') {
+        if (dbProfiles.status === 'fulfilled' && dbProfiles.value !== null) {
           const profilesList = dbProfiles.value || [];
           const mappedStaff: StaffUser[] = profilesList.map((p) => ({
             id: p.id,
@@ -1193,14 +1295,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Supabase background sync note:', err);
       }
     }
+    }; // end runSync
+
+    const p = runSync().finally(() => {
+      if (refreshInFlightRef.current === p) {
+        refreshInFlightRef.current = null;
+      }
+    });
+    if (!force) {
+      refreshInFlightRef.current = p;
+    }
+    return p;
   }, []);
 
-  // Sync on mount, listen on Supabase Realtime channel, BroadcastChannel, and fallback polling
+  // Lazy-load heavy clinical details whenever a user opens a patient chart
+  useEffect(() => {
+    if (selectedPatientForDetail?.id) {
+      loadPatientDetails(selectedPatientForDetail.id);
+    }
+  }, [selectedPatientForDetail?.id, loadPatientDetails]);
+
+  // Sync on mount, listen on scoped/debounced Supabase Realtime channel, BroadcastChannel, and visibility-aware fallback
   useEffect(() => {
     let isDisposed = false;
     let realtimeChannel: any = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const pendingScopes = new Set<SyncScope>();
+
+    const scheduleScopedRefresh = (scope: SyncScope) => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      pendingScopes.add(scope);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        const scopesToSync = Array.from(pendingScopes);
+        pendingScopes.clear();
+        if (scopesToSync.length > 0) {
+          refreshState(true, scopesToSync);
+        }
+      }, 600);
+    };
 
     const cleanupRealtime = () => {
+      realtimeConnectedRef.current = false;
       if (realtimeChannel) {
         try {
           supabase.removeChannel(realtimeChannel);
@@ -1211,22 +1347,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     refreshState();
 
-    // Only connect Supabase Realtime after verifying the cloud project is not restricted (HTTP 402)
+    // Only connect Supabase Realtime after verifying the cloud project is not restricted
     probeSupabaseAvailability().then((available) => {
       if (isDisposed || !available || !isSupabaseAvailable()) return;
       try {
         realtimeChannel = supabase
           .channel('realtime:clinic_operations')
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'tokens' }, () => refreshState())
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'appointments' }, () => refreshState())
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'patients' }, () => refreshState())
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'invoices' }, () => refreshState())
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => refreshState())
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'dental_chairs' }, () => refreshState())
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'audit_events' }, () => refreshState())
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'enquiries' }, () => refreshState())
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'tokens' }, () => scheduleScopedRefresh('tokens'))
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'appointments' }, () => scheduleScopedRefresh('appointments'))
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'patients' }, () => scheduleScopedRefresh('patients'))
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'invoices' }, () => scheduleScopedRefresh('invoices'))
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => scheduleScopedRefresh('payments'))
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'dental_chairs' }, () => scheduleScopedRefresh('chairs'))
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'enquiries' }, () => scheduleScopedRefresh('enquiries'))
           .subscribe((status) => {
-            if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            if (status === 'SUBSCRIBED') {
+              realtimeConnectedRef.current = true;
+            } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
               cleanupRealtime();
             }
           });
@@ -1247,7 +1384,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         channel = new BroadcastChannel('smilecare_sync');
         channel.onmessage = (msg) => {
           if (msg.data === 'sync') {
-            refreshState();
+            refreshState(false, ['tokens', 'appointments', 'invoices']);
           }
         };
       } catch (e) {
@@ -1255,13 +1392,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    // Realtime background sync for enquiries, tokens, appointments, and visits (every 30 seconds fallback)
+    // Visibility-aware fallback poll: ONLY runs when tab is visible AND Realtime is disconnected (every 120s, tokens+appointments only)
     const interval = setInterval(() => {
-      refreshState();
-    }, 30000);
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (realtimeConnectedRef.current) return;
+      refreshState(false, ['tokens', 'appointments']);
+    }, 120000);
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refreshState(false, ['tokens', 'appointments']);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     return () => {
       isDisposed = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       unsubStatus();
       cleanupRealtime();
       if (channel) channel.close();
@@ -3880,6 +4032,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         latestCreatedAppointment,
         setLatestCreatedAppointment,
         refreshState,
+        loadPatientDetails,
+        loadMorePatients,
         isSidebarCollapsed,
         toggleSidebar,
         setSidebarCollapsed,
