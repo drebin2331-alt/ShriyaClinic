@@ -178,7 +178,7 @@ const handleSupabaseError = (context: string, error: any): void => {
 // PATIENTS DATA LAYER (Summary list vs Lazy-loaded heavy clinical JSONB)
 // ============================================================================
 const PATIENT_SUMMARY_COLUMNS =
-  'id, op_number, name, date_of_birth, phone, secondary_phone, email, age, gender, address, referral_source, registered_by, emergency_contact, assigned_doctor_id, assigned_doctor_name, first_visit_date, last_visit, total_visits, upcoming_appointment_date, current_treatment, status, outstanding_balance, case_sheet_completed, case_sheet_completed_at, created_at';
+  'id, op_number, name, date_of_birth, phone, secondary_phone, email, age, gender, address, referral_source, registered_by, emergency_contact, assigned_doctor_id, assigned_doctor_name, first_visit_date, last_visit, total_visits, upcoming_appointment_date, current_treatment, status, outstanding_balance, dental_history, created_at';
 
 const PATIENT_DETAIL_COLUMNS =
   'id, medical_history, dental_history, dental_chart, clinical_notes, treatment_plans, allergies, visits';
@@ -207,9 +207,9 @@ const mapPatientRow = (row: any, includeHeavy = false): PatientRecord => ({
   status: row.status || 'New Patient',
   outstandingBalance: Number(row.outstanding_balance) || 0,
   caseSheetCompleted: Boolean(row.case_sheet_completed || row.dental_history?.caseSheetCompleted),
-  caseSheetCompletedAt: row.dental_history?.completedAt || row.case_sheet_completed_at,
+  caseSheetCompletedAt: row.dental_history?.completedAt || row.dental_history?.caseSheetCompletedAt || row.case_sheet_completed_at,
   medicalHistory: includeHeavy ? (row.medical_history || { allergies: [], conditions: [] }) : { allergies: [], conditions: [] },
-  dentalHistory: includeHeavy ? (row.dental_history || {}) : {},
+  dentalHistory: row.dental_history || {},
   dentalChart: includeHeavy && Array.isArray(row.dental_chart) ? row.dental_chart : [],
   clinicalNotes: includeHeavy ? (row.clinical_notes || []) : [],
   treatmentPlans: includeHeavy && Array.isArray(row.treatment_plans) ? row.treatment_plans : [],
@@ -460,7 +460,7 @@ export const deleteAppointmentFromDb = async (aptId: string): Promise<void> => {
 // QUEUE TOKENS DATA LAYER
 // ============================================================================
 const TOKEN_COLUMNS =
-  'id, token_number, visit_id, appointment_id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, chair_id, status, priority, reason_for_visit, estimated_wait_minutes, called_at, started_at, completed_at, created_at, date';
+  'id, token_number, visit_id, appointment_id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, chair_id, status, priority, reason_for_visit, estimated_wait_minutes, called_at, started_at, completed_at, created_at';
 
 export const fetchTokensFromDb = async (options?: {
   limit?: number;
@@ -876,7 +876,7 @@ export const saveChairToDb = async (chair: DentalChair): Promise<void> => {
 // PRESCRIPTIONS DATA LAYER
 // ============================================================================
 const PRESCRIPTION_COLUMNS =
-  'id, visit_id, patient_id, patient_name, patient_op_number, patient_age, patient_gender, doctor_id, doctor_name, date, diagnosis, items, doctor_notes, follow_up_date, created_at';
+  'id, visit_id, patient_id, patient_name, doctor_name, date, diagnosis, items, doctor_notes, follow_up_date, created_at';
 
 export const fetchPrescriptionsFromDb = async (options?: {
   limit?: number;

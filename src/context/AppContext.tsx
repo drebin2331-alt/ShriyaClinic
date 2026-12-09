@@ -1145,7 +1145,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ]);
 
         // Sync patients summary directly from Supabase (preserving any already-loaded heavy clinical data)
-        if (dbPatients.status === 'fulfilled' && dbPatients.value !== null) {
+        if (dbPatients.status === 'fulfilled' && dbPatients.value !== null && dbPatients.value.length > 0) {
           const rawList = dbPatients.value || [];
           setPatients((prev) => {
             const prevMap = new Map<string, PatientRecord>((prev || []).map((p) => [p.id, p]));
